@@ -1,43 +1,58 @@
+import asyncio
 import tkinter as tk
+from tkinter import messagebox
+
 from insights import MyServer
 
 
-class ServerUI(tk.Frame):
-    server = None
+def main():
+    root = tk.Tk()
+    root.title("WebSocket chat")
+    loop = asyncio.new_event_loop()
+    server = MyServer()
+    task = None
+    closing = False
 
-    def __init__(self, master=None):
-        tk.Frame.__init__(self, master)
-        self.server = MyServer(12345)
-        self.pack()
-        self.create_widgets()
+    def start():
+        nonlocal task
+        task = loop.create_task(server.start())
+        start_button.config(state="disabled")
+        stop_button.config(state="normal")
+
+    def stop():
+        if task and not task.done():
+            task.cancel()
+        stop_button.config(state="disabled")
+
+    def quit_app():
+        nonlocal closing
+        closing = True
+        stop()
+
+    def tick():
+        nonlocal task
+        loop.call_soon(loop.stop)
+        loop.run_forever()
+        if task and task.done():
+            if not task.cancelled() and task.exception():
+                messagebox.showerror("Server error", str(task.exception()))
+            task = None
+            start_button.config(state="normal")
+            stop_button.config(state="disabled")
+        if closing and task is None:
+            root.destroy()
+        else:
+            root.after(10, tick)
+
+    start_button = tk.Button(root, text="Start server", command=start)
+    stop_button = tk.Button(root, text="Stop server", command=stop, state="disabled")
+    start_button.pack()
+    stop_button.pack()
+    root.protocol("WM_DELETE_WINDOW", quit_app)
+    tick()
+    root.mainloop()
+    loop.close()
 
 
-    def create_widgets(self):
-        print('ssadasdas')
-        self.run_server = tk.Button(self)
-        self.run_server["text"] = "RunServer"
-        self.run_server["command"] = self.run_server
-        self.run_server.pack(side="top")
-
-        self.stop_server = tk.Button(self)
-        self.stop_server["text"] = "StopServer"
-        self.stop_server["command"] = self.stop_server
-        self.stop_server.pack(side="bottom")
-
-
-        self.QUIT = tk.Button(self, text="QUIT", fg="red",
-                              command=root.destroy)
-        self.QUIT.pack(side="bottom")
-
-    def run_server(self):
-        print("Start")
-        self.server.run()
-
-    def stop_server(self):
-        print("End")
-        self.server.server_running_status = False
-
-
-# root = tk.Tk()
-# app = ServerUI(master=root)
-# app.mainloop()
+if __name__ == "__main__":
+    main()

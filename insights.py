@@ -1,198 +1,281 @@
-import time
-import datetime
-import socket
-import threading
-import struct
-from hashlib import sha1
-from base64 import b64encode
-import sys
-import re
+"""RFC 6455 version 13 chat server using standard-library streams."""
+import asyncio
+from collections import deque
+import base64
+import hashlib
 import json
+import logging
+import re
+import struct
+from contextlib import suppress
+
+from variables import config, server_context
+
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
 
 
-class Client:
-    id = 0
-    address = None
-    is_hand_shaken = False
-    isConnected = False
-    client_connection = None
+class Close(Exception):
+    def __init__(self, code):
+        self.code = code
 
-    def __init__(self, address, client_connection):
-        Client.id += 1
-        self.address = address
-        self.is_hand_shaken = True
-        self.isConnected = True
-        self.client_connection = client_connection
+
+def handshake(request):
+    lines = request.decode("ascii").split("\r\n")
+    if lines[0] != f"GET {config.path} HTTP/1.1":
+        raise ValueError
+    headers = {}
+    for line in lines[1:-2]:
+        name, colon, value = line.partition(":")
+        name = name.lower()
+        if not colon or not re.fullmatch(TOKEN, name) or re.search(r"[^\t -~]", value):
+            raise ValueError
+        if name in headers and name not in ("connection", "upgrade"):
+            raise ValueError
+        headers[name] = headers.get(name, "") + ("," if name in headers else "") + value.strip()
+
+    def tokens(name):
+        return {v.strip().lower() for v in headers[name].split(",")}
+
+    host = re.fullmatch(r"(\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?", headers["host"].lower())
+    if not host or host[1].strip("[]") not in config.allowed_hosts:
+        raise ValueError
+    if host[2] and not 1 <= int(host[2]) <= 65535:
+        raise ValueError
+    if "upgrade" not in tokens("connection") or "websocket" not in tokens("upgrade"):
+        raise ValueError
+    if "transfer-encoding" in headers or "content-length" in headers:
+        raise ValueError
+    if headers.get("origin") not in config.allowed_origins:
+        return b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"
+    if headers["sec-websocket-version"] != "13":
+        return (b"HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n"
+                b"Upgrade: websocket\r\nConnection: close\r\n\r\n")
+    key = headers["sec-websocket-key"]
+    if len(base64.b64decode(key, validate=True)) != 16:
+        raise ValueError
+    accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest())
+    return (b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+            b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+
+
+def frame(opcode, data):
+    size = len(data)
+    if size < 126:
+        length = bytes([size])
+    elif size <= 65535:
+        length = struct.pack("!BH", 126, size)
+    else:
+        length = struct.pack("!BQ", 127, size)
+    return bytes([0x80 | opcode]) + length + data
+
+
+async def read_frame(reader, used, kind):
+    first, second = await reader.readexactly(2)
+    final, opcode = bool(first & 128), first & 15
+    size = second & 127
+    if first & 112 or not second & 128 or opcode not in (0, 1, 2, 8, 9, 10):
+        raise Close(1002)
+    if opcode >= 8:
+        if not final or size > 125:
+            raise Close(1002)
+    elif (opcode == 0) != bool(kind):
+        raise Close(1002)
+    if size >= 126:
+        width = 2 if size == 126 else 8
+        size = int.from_bytes(await reader.readexactly(width), "big")
+        if size < (126 if width == 2 else 65536) or size >= 2**63:
+            raise Close(1002)
+    limit = (config.max_file_bytes + 4 + 4 * config.max_name_chars + 255
+             if (opcode or kind) == 2 else config.max_message_bytes)
+    if opcode < 8 and size + used > limit:
+        raise Close(1009)
+    mask = await reader.readexactly(4)
+    data = await reader.readexactly(size)
+    return final, opcode, bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+
+def utf8(data):
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Close(1007) from None
+
+
+def validate_close(data):
+    if len(data) == 1:
+        raise Close(1002)
+    if data:
+        code = int.from_bytes(data[:2], "big")
+        if not (1000 <= code <= 1014 and code not in (1004, 1005, 1006)
+                or 3000 <= code <= 4999):
+            raise Close(1002)
+        utf8(data[2:])
+
+
+def chat_message(data):
+    raw = utf8(data)
+    try:
+        obj = json.loads(raw)
+        if not isinstance(obj, dict) or set(obj) != {"name", "data"}:
+            raise Close(1008)
+        for key, limit in (("name", config.max_name_chars), ("data", config.max_data_chars)):
+            value = obj[key]
+            if not isinstance(value, str) or not value.strip() or len(value) > limit:
+                raise Close(1008)
+        return json.dumps(obj, ensure_ascii=False).encode()
+    except (ValueError, RecursionError):
+        raise Close(1008) from None
+
+
+def attachment(data):
+    """Two network-order byte lengths, UTF-8 sender and filename, then file bytes."""
+    if len(data) < 4:
+        raise Close(1003)
+    n, f = struct.unpack_from("!HH", data)
+    start = 4 + n + f
+    if start > len(data) or f > 255:
+        raise Close(1008)
+    name = utf8(data[4:4+n])
+    filename = utf8(data[4+n:start])
+    if (not name.strip() or len(name) > config.max_name_chars
+            or not filename.strip() or filename in (".", "..")
+            or re.search(r"[/\\\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]", filename)):
+        raise Close(1008)
+    if len(data) - start > config.max_file_bytes:
+        raise Close(1009)
+    return data
+
+
+async def send(writer, packet):
+    if writer.is_closing():
+        return
+    writer.write(packet)
+    try:
+        await asyncio.wait_for(writer.drain(), config.write_seconds)
+    except (OSError, asyncio.TimeoutError):
+        writer.transport.abort()
 
 
 class MyServer:
-    __doc__ = "instance of my customized web socket server"
-    clients_dictionary = {}
-    server_port = 0
-    server_running_status = False
-    handshake_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-    server_socket = None
-    server_host = None
-    server_ip = None
-    server_web_socket_answer = ('HTTP/1.1 101 Switching Protocols',
-                                                    'Upgrade: websocket',
-                                                    'Connection: Upgrade',
-                                                    'Sec-WebSocket-Accept: {key}\r\n\r\n',)
+    def __init__(self, port=None):
+        self.port = config.port if port is None else port
+        self.clients = set()
+        self.connections = {}
+        self.history = deque()
+        self.history_size = 0
+        self.sequence = 0
 
-    STREAM = 0x0
-    TEXT = 0x1
-    BINARY = 0x2
-    CLOSE = 0x8
-    PING = 0x9
-    PONG = 0xA
+    def remember(self, packet):
+        self.sequence += 1
+        self.history.append((self.sequence, packet))
+        self.history_size += len(packet)
+        while len(self.history) > config.history_messages or self.history_size > config.history_bytes:
+            self.history_size -= len(self.history.popleft()[1])
 
-    def __init__(self, port):
-        self.clients_dictionary = {}
-        self.server_port = port
+    async def join(self, writer):
+        # Catch up without holding the broadcast lock during network writes.
+        cursor = self.history[0][0] - 1 if self.history else self.sequence
+        while cursor < self.sequence:
+            pending = [(i, p) for i, p in self.history if i > cursor]
+            if not pending or pending[0][0] != cursor + 1:
+                await send(writer, frame(8, struct.pack("!H", 1013)))
+                return False
+            for cursor, packet in pending:
+                await send(writer, packet)
+                if writer.is_closing():
+                    return False
+        # No await between checking the sequence and subscribing to live data.
+        self.clients.add(writer)
+        return True
+
+    async def chat(self, reader, writer):
+        parts = bytearray()
+        kind = 0
+        while True:
+            final, opcode, data = await asyncio.wait_for(
+                read_frame(reader, len(parts), kind), config.frame_seconds)
+            if opcode == 8:
+                validate_close(data)
+                return data
+            if opcode == 9:
+                await send(writer, frame(10, data))
+                continue
+            if opcode == 10:
+                continue
+            if opcode:
+                kind = opcode
+            parts.extend(data)
+            if final:
+                packet = frame(kind, attachment(parts) if kind == 2 else chat_message(parts))
+                kind = 0
+                parts.clear()
+                async with self.broadcast_lock:
+                    self.remember(packet)
+                    await asyncio.gather(*(send(peer, packet) for peer in self.clients))
+
+    async def handle(self, reader, writer):
+        if len(self.connections) >= config.max_connections:
+            writer.close()
+            return
+        self.connections[writer] = asyncio.current_task()
+        try:
+            try:
+                request = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), config.handshake_seconds)
+                response = handshake(request)
+            except (ValueError, KeyError, asyncio.LimitOverrunError):
+                response = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
+            await send(writer, response)
+            if not response.startswith(b"HTTP/1.1 101 "):
+                return
+            if not await self.join(writer):
+                return
+            try:
+                payload = await self.chat(reader, writer)
+            except Close as error:
+                payload = struct.pack("!H", error.code)
+            except asyncio.TimeoutError:
+                payload = struct.pack("!H", 1001)
+            finally:
+                self.clients.discard(writer)
+            await send(writer, frame(8, payload))
+        except (asyncio.IncompleteReadError, OSError, asyncio.TimeoutError):
+            pass
+        finally:
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+            self.connections.pop(writer, None)
+
+    async def listener(self):
+        self.broadcast_lock = asyncio.Lock()
+        context = server_context(config)
+        return await asyncio.start_server(
+            self.handle, config.bind_host, self.port, limit=config.max_header_bytes,
+            ssl=context, ssl_handshake_timeout=config.handshake_seconds if context else None,
+        )
+
+    async def start(self):
+        async with await self.listener() as server:
+            logging.info("Listening on %s:%d", config.bind_host, self.port)
+            try:
+                await server.serve_forever()
+            finally:
+                for writer in self.clients:
+                    writer.write(frame(8, struct.pack("!H", 1001)))
+                self.clients.clear()
+                tasks = list(self.connections.values())
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     def run(self):
-        self.server_running_status = True
-        print('[{}] Starting a Server  ...'.format(self.get_Server_time()))
-        self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.server_host = socket.gethostname()
-        self.server_ip = socket.gethostbyname(self.server_host)
-        print("[{}] Host IP : {} : NAME : {} : PORT : {}".format(self.get_Server_time()
-                                                 ,self.server_ip
-                                                 , self.server_host
-                                                 , self.server_port))
-        self.server_socket.bind(("", self.server_port))
-        self.server_socket.listen(5)
-        while self.server_running_status:
-            c, client_address = self.server_socket.accept()
-            print('[{}] Client connected: {}'.format(self.get_Server_time()
-                                                     ,client_address))
-            threading.Thread(target=self.do_handshake, args=(c, client_address)).start()
+        asyncio.run(self.start())
 
-    def do_handshake(self, c, client_address):
-        print('[{}] Handshake with : {}'.format(self.get_Server_time(), client_address))
-        if client_address not in self.clients_dictionary:
-            text = c.recv(1024)
-            client_msg = text.decode("utf-8")
-            # print(text)
-            key = (re.search('Sec-WebSocket-Key:\s+(.*?)[\n\r]+', client_msg)
-                   .groups()[0]
-                   .strip())
-            k = sha1((key + self.handshake_GUID).encode("utf-8")).digest()
-            response_key = b64encode(k)
-            response = '\r\n'\
-                .join(self.server_web_socket_answer)\
-                .format(key=response_key)\
-                .replace("b'", "")\
-                .replace("'", "")
-            # print(response)
-            c.sendto(response.encode("utf-8"), client_address)
-            user = Client(client_address, c)
-            self.clients_dictionary[client_address] = user
-            self.interchange(c, client_address)
-        else:
-            self.interchange(c, client_address)
 
-    def interchange(self, c, client_address):
-        lock = threading.Lock()
-        lock.acquire()
-        while 1:
-            print("[{}] Waiting for data from {}".format(self.get_Server_time(), client_address))
-            data = c.recv(1024)
-            data_length = data[1] & 127
-            index_mask = 2
-            if data_length == 126:
-                index_mask = 4
-            elif data_length == 127:
-                index_mask = 10
-
-            masks = [m for m in data[index_mask: index_mask + 4]]
-            index_first_data_byte = index_mask + 4
-            decoded_chars = []
-            un = []
-            i = index_first_data_byte
-            j = 0
-            while i < len(data):
-                decoded_chars.append(chr((data[i] ^ masks[j % 4])))
-                i += 1
-                j += 1
-            # print("Done", len(data))
-
-            if not data:
-                print("No data")
-                break
-            json_message = ''.join(decoded_chars)
-
-            print('Data from', client_address, ':', json_message)
-            try:
-                if len(json_message) > 0:
-                    json_object = json.loads(json_message)
-                    self.send_message(c, json_object)
-                #  break
-            except Exception as e:
-                print("{} Something bad happened   {} \n  ".format(self.get_Server_time(), e))
-                sys.exit(1)
-                lock.release()
-
-    def send_message(self, client, data):
-        # deserializing json object to message
-        data = json.dumps(data, sort_keys=True)
-        # Empty message to start with
-        message = ""
-        # always send an entire message as one frame (fin)
-        b1 = 0x80
-
-        if type(data) == str:
-            b1 |= self.TEXT
-            payload = data.encode("UTF8")
-
-        elif type(data) == bytes:
-            b1 |= self.TEXT
-            payload = data
-
-        # Append 'FIN' flag to the message
-        message += chr(b1)
-
-        # never mask frames from the server to the client
-        # always debug your code to be sure that proper bytes (your message) are going to be sent
-        # in the end
-
-        b2 = 0
-
-        # How long is our payload?
-        length = len(payload)
-        if length < 126:
-            b2 |= length
-            message += chr(b2)
-
-        elif length < (2 ** 16) - 1:
-            b2 |= 126
-            message += chr(b2)
-            l = struct.pack(">H", length)
-            message += l
-
-        else:
-            l = struct.pack(">Q", length)
-            b2 |= 127
-            message += chr(b2)
-            message += l
-
-        # Append payload to message
-        message += data
-        # string.encode(utf-8) method , put junk byte in the start of byte array
-        # and instead proper masking bit you get wrong bit from junk byte passed by string.encode()
-        # so i decided remove this byte by using del from byte array
-        a = bytearray(message, 'utf-8')
-        del a[0:1]
-        # for broadcast messaging to all connected clients
-        # you can use  dictionary with client objects collection and keep all connections
-        # together for broadcasting.... despite PTP tcp connection you still can broadcast
-        # via saved client connections
-        for the_key in self.clients_dictionary.keys():
-            obj = self.clients_dictionary[the_key]
-            obj.client_connection.send(a)
-        #client.send(a)
-
-    def get_Server_time(self):
-        return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-server = MyServer(12345)
-server.run()
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    try:
+        MyServer().run()
+    except KeyboardInterrupt:
+        pass

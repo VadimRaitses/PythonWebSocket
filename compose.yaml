@@ -1,0 +1,23 @@
+x-chat: &chat
+  image: pythonwebsocket:local
+  build: .
+  user: "${CHAT_UID:-10001}:${CHAT_GID:-10001}"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  volumes:
+    - ./variables:/app/variables:ro
+  environment:
+    CHAT_BIND_HOST: "0.0.0.0"
+    CHAT_WEB_HOST: "0.0.0.0"
+
+services:
+  websocket:
+    <<: *chat
+    ports:
+      - "${PUBLISH_HOST:-127.0.0.1}:${WS_PORT:-12345}:${WS_PORT:-12345}"
+  web:
+    <<: *chat
+    command: ["python", "serve_client.py"]
+    ports:
+      - "${PUBLISH_HOST:-127.0.0.1}:${WEB_PORT:-8000}:${WEB_PORT:-8000}"

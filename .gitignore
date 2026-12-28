@@ -1,0 +1,4 @@
+.venv/
+__pycache__/
+variables/local.json
+variables/certs/

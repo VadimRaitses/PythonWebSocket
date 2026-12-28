@@ -1,0 +1,10 @@
+*
+!Dockerfile
+!insights.py
+!serve_client.py
+!ClientSite/
+!ClientSite/**
+!variables/
+variables/*
+!variables/__init__.py
+!variables/defaults.json
