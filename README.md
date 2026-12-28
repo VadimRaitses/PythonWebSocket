@@ -3,6 +3,8 @@
 Local browser chat using only Python’s standard library. The server implements RFC 6455 handshakes,
 framing, fragmentation, ping/pong and closing connections.
 
+![Campfire chat showing two participants exchanging greetings in General](Screenshot%202026-12-28%20at%2018.33.24.png)
+
 ## Quick start with Docker Compose
 
 With Docker Compose v2 and Make installed, run `make up`. Once the services
